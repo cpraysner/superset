@@ -16,8 +16,10 @@
 # under the License.
 
 import os
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+from flask import Flask
 from sqlalchemy.exc import OperationalError
 
 from superset.app import AppRootMiddleware, create_app, SupersetApp
@@ -257,3 +259,57 @@ class TestCreateAppRoot:
 
         assert isinstance(app.wsgi_app, AppRootMiddleware)
         assert app.wsgi_app.app_root == "/from-param"
+
+
+class TestSecurityHeaders:
+    """Tests that security-sensitive response headers are applied globally."""
+
+    def _build_app_with_request_handlers(
+        self, extra_config: dict[str, Any] | None = None
+    ) -> Flask:
+        """Build a minimal Flask app with the ``apply_http_headers`` after-request
+        handler registered by ``SupersetAppInitializer.register_request_handlers``.
+
+        The full Superset app boot is intentionally avoided so this test stays
+        focused on the middleware responsible for setting security headers.
+        """
+        app = Flask(__name__)
+        app.config["DEFAULT_HTTP_HEADERS"] = {}
+        app.config["OVERRIDE_HTTP_HEADERS"] = {}
+        app.config["HTTP_HEADERS"] = {}
+        if extra_config:
+            app.config.update(extra_config)
+
+        @app.route("/__test__")
+        def _test_endpoint():
+            return "ok"
+
+        initializer = SupersetAppInitializer.__new__(SupersetAppInitializer)
+        initializer.superset_app = app
+        initializer.config = app.config
+        initializer.register_request_handlers()
+        return app
+
+    def test_x_content_type_options_nosniff_is_set(self):
+        """The ``X-Content-Type-Options: nosniff`` header must be present on
+        every response to mitigate MIME-type sniffing attacks (CWE-693)."""
+        app = self._build_app_with_request_handlers()
+        with app.test_client() as client:
+            response = client.get("/__test__")
+
+        assert response.status_code == 200
+        assert response.headers.get("X-Content-Type-Options") == "nosniff"
+
+    def test_x_content_type_options_respects_override(self):
+        """If the header has already been set upstream (e.g. by Flask-Talisman
+        or ``OVERRIDE_HTTP_HEADERS``), the middleware must not overwrite it."""
+        app = self._build_app_with_request_handlers(
+            extra_config={
+                "OVERRIDE_HTTP_HEADERS": {"X-Content-Type-Options": "nosniff"}
+            }
+        )
+        with app.test_client() as client:
+            response = client.get("/__test__")
+
+        # Exactly one value, no duplicate headers.
+        assert response.headers.get_all("X-Content-Type-Options") == ["nosniff"]

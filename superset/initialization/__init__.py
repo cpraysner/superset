@@ -677,6 +677,13 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
                 if k not in response.headers:
                     response.headers[k] = v
 
+            # Always set X-Content-Type-Options: nosniff to prevent MIME-type
+            # sniffing attacks (CWE-693). This is applied regardless of
+            # Flask-Talisman configuration so the protection cannot be
+            # accidentally disabled.
+            if "X-Content-Type-Options" not in response.headers:
+                response.headers["X-Content-Type-Options"] = "nosniff"
+
             # Allow service worker to control the root scope for PWA file handling
             if (
                 request.path.endswith("service-worker.js")
