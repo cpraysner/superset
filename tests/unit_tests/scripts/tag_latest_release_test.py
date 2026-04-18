@@ -53,12 +53,31 @@ def test_tag_latest_release(tag, expected_output):
     ) as subprocess_mock:
         result = BashMock.tag_latest_release(tag)
 
-        subprocess_mock.assert_called_once_with(  # noqa: S604
-            f"./scripts/tag_latest_release.sh {tag} --dry-run",
-            shell=True,
+        subprocess_mock.assert_called_once_with(
+            ["./scripts/tag_latest_release.sh", tag, "--dry-run"],
             capture_output=True,
             text=True,
             env={"TEST_ENV": "true"},
+            check=False,
         )
 
         assert expected_output in result.stdout
+
+
+def test_tag_latest_release_rejects_shell_injection(tmp_path):
+    """Regression test for CWE-78: a tag containing shell metacharacters must
+    be passed as a literal argument, not interpreted by a shell."""
+    canary = tmp_path / "pwned"
+    # A shell-interpreted command would create ``canary``; with shell=False
+    # the metacharacters are treated as part of the tag string.
+    malicious_tag = f"1.0.0; touch {canary}"
+
+    result = BashMock.tag_latest_release(malicious_tag)
+
+    assert not canary.exists(), (
+        "Shell metacharacters in the tag were interpreted by a shell; "
+        "subprocess call is vulnerable to command injection."
+    )
+    # The script should reject the malicious tag as a non-semver value
+    # rather than silently executing it.
+    assert "is not a valid release version" in result.stdout
