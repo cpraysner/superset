@@ -20,6 +20,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yaml
 
 
@@ -180,6 +181,36 @@ def test_load_examples_from_configs_wires_command_correctly(
         force_data=True,
     )
     mock_command.run.assert_called_once()
+
+
+@patch("superset.examples.utils.ImportExamplesCommand")
+def test_load_configs_from_directory_rejects_unsafe_yaml_tags(
+    mock_command_cls,
+):
+    """load_configs_from_directory() must use a safe YAML loader when parsing
+    metadata.yaml to prevent arbitrary code execution via deserialization
+    (CWE-502).
+
+    YAML tags like ``!!python/object/apply:os.system`` are only honored by
+    ``yaml.Loader`` / ``yaml.FullLoader``. A safe loader (``yaml.safe_load`` or
+    ``yaml.SafeLoader``) must raise a ``YAMLError`` when it encounters one of
+    these tags instead of instantiating the referenced Python object.
+    """
+    from superset.examples.utils import load_configs_from_directory
+
+    with TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        # A malicious metadata.yaml that would execute ``os.system("echo pwned")``
+        # under ``yaml.Loader`` but must be rejected by a safe loader.
+        (root / "metadata.yaml").write_text(
+            "!!python/object/apply:os.system ['echo pwned']\n"
+        )
+
+        with pytest.raises(yaml.YAMLError):
+            load_configs_from_directory(root)
+
+        # The unsafe payload must be rejected before the import command runs.
+        mock_command_cls.assert_not_called()
 
 
 @patch("superset.examples.utils.ImportExamplesCommand")
