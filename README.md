@@ -61,6 +61,26 @@ A modern, enterprise-ready business intelligence web application.
 [**Resources**](#resources) |
 [**Organizations Using Superset**](https://superset.apache.org/inTheWild)
 
+## Configuration
+
+Superset requires a strong, secret `SECRET_KEY` for session cookies, CSRF
+protection, and the encryption of sensitive fields in the metadata database.
+
+You **must** provide a value via the `SUPERSET_SECRET_KEY` environment
+variable or by setting `SECRET_KEY` in your `superset_config.py`. There is
+no hardcoded default — Superset refuses to start in production if
+`SECRET_KEY` is unset or left at the insecure placeholder value.
+
+Generate a strong random key and export it before starting the server:
+
+```bash
+export SUPERSET_SECRET_KEY="$(openssl rand -base64 42)"
+```
+
+See
+[Specifying a SECRET_KEY](https://superset.apache.org/docs/configuration/configuring-superset#specifying-a-secret_key)
+for rotation guidance and additional configuration details.
+
 ## Why Superset?
 
 Superset is a modern data exploration and data visualization platform. Superset can replace or augment proprietary business intelligence tools for many teams. Superset integrates well with a variety of data sources.

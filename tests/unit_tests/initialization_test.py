@@ -18,9 +18,11 @@
 import os
 from unittest.mock import MagicMock, patch
 
+import pytest
 from sqlalchemy.exc import OperationalError
 
 from superset.app import AppRootMiddleware, create_app, SupersetApp
+from superset.constants import CHANGE_ME_SECRET_KEY
 from superset.initialization import SupersetAppInitializer
 
 
@@ -257,3 +259,62 @@ class TestCreateAppRoot:
 
         assert isinstance(app.wsgi_app, AppRootMiddleware)
         assert app.wsgi_app.app_root == "/from-param"
+
+
+@pytest.fixture
+def _force_production_mode():
+    """Force ``is_test()`` to report False so we exercise the production branch."""
+    with patch("superset.initialization.is_test", return_value=False):
+        yield
+
+
+class TestCheckSecretKey:
+    """Verify that Superset refuses to start with an insecure SECRET_KEY."""
+
+    def _build_initializer(
+        self, secret_key: object, *, debug: bool = False, testing: bool = False
+    ) -> SupersetAppInitializer:
+        mock_app = MagicMock()
+        mock_app.debug = debug
+        mock_app.config = {"SECRET_KEY": secret_key, "TESTING": testing}
+        return SupersetAppInitializer(mock_app)
+
+    @pytest.mark.usefixtures("_force_production_mode")
+    @pytest.mark.parametrize("secret_key", [None, ""])
+    def test_check_secret_key_exits_when_unset_in_production(self, secret_key):
+        """Startup must fail loudly when SECRET_KEY is unset in production."""
+        initializer = self._build_initializer(secret_key)
+
+        with pytest.raises(SystemExit) as excinfo:
+            initializer.check_secret_key()
+
+        assert excinfo.value.code == 1
+
+    @pytest.mark.usefixtures("_force_production_mode")
+    def test_check_secret_key_exits_when_default_in_production(self):
+        """Startup must fail loudly when SECRET_KEY is the insecure default."""
+        initializer = self._build_initializer(CHANGE_ME_SECRET_KEY)
+
+        with pytest.raises(SystemExit) as excinfo:
+            initializer.check_secret_key()
+
+        assert excinfo.value.code == 1
+
+    @pytest.mark.usefixtures("_force_production_mode")
+    def test_check_secret_key_passes_when_set_in_production(self):
+        """A non-default SECRET_KEY should allow startup to proceed."""
+        initializer = self._build_initializer("a-strong-random-secret")
+
+        # Should not raise SystemExit.
+        initializer.check_secret_key()
+
+    @pytest.mark.usefixtures("_force_production_mode")
+    def test_check_secret_key_warns_but_continues_in_debug_mode(self):
+        """In debug/test mode, startup should continue with a placeholder key."""
+        initializer = self._build_initializer(None, debug=True)
+
+        # Should not raise SystemExit.
+        initializer.check_secret_key()
+
+        # Dev/test fallback lets the app keep booting.
+        assert initializer.superset_app.config["SECRET_KEY"] == CHANGE_ME_SECRET_KEY
