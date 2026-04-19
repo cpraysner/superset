@@ -50,6 +50,7 @@ from superset.extensions import (
     db,
     encrypted_field_factory,
     feature_flag_manager,
+    limiter,
     machine_auth_provider_factory,
     manifest_processor,
     migrate,
@@ -750,6 +751,7 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
         self.setup_bundle_manifest()
         self.register_blueprints()
         self.configure_wtf()
+        self.configure_rate_limiter()
         self.configure_middlewares()
         self.configure_cache()
         self.set_db_default_isolation()
@@ -811,6 +813,24 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
 
     def configure_feature_flags(self) -> None:
         feature_flag_manager.init_app(self.superset_app)
+
+    def configure_rate_limiter(self) -> None:
+        # Security-sensitive endpoints (such as password-reset) rely on this
+        # limiter, so its storage must be initialized and it must stay active
+        # regardless of the deployment-level ``RATELIMIT_ENABLED`` toggle that
+        # governs performance-oriented application limits. We temporarily
+        # force the config flag so flask-limiter wires up storage, then
+        # restore the original value for any other callers that inspect it.
+        original_enabled = self.config.get("RATELIMIT_ENABLED")
+        self.superset_app.config["RATELIMIT_ENABLED"] = True
+        try:
+            limiter.init_app(self.superset_app)
+        finally:
+            if original_enabled is None:
+                self.superset_app.config.pop("RATELIMIT_ENABLED", None)
+            else:
+                self.superset_app.config["RATELIMIT_ENABLED"] = original_enabled
+        limiter.enabled = True
 
     def configure_sqlglot_dialects(self) -> None:
         extensions = self.config["SQLGLOT_DIALECTS_EXTENSIONS"]

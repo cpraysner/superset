@@ -23,6 +23,8 @@ from flask_appbuilder.api import rison, safe, SQLAInterface
 from flask_appbuilder.api.schemas import get_list_schema
 from flask_appbuilder.security.decorators import permission_name, protect
 from flask_appbuilder.security.sqla.models import RegisterUser, Role
+from flask_limiter import RequestLimit
+from flask_limiter.util import get_remote_address
 from flask_wtf.csrf import generate_csrf
 from marshmallow import EXCLUDE, fields, post_load, Schema, ValidationError
 from sqlalchemy import asc, desc
@@ -33,7 +35,7 @@ from superset.commands.dashboard.embedded.exceptions import (
 )
 from superset.commands.exceptions import ForbiddenError
 from superset.exceptions import SupersetGenericErrorException
-from superset.extensions import db, event_logger
+from superset.extensions import db, event_logger, limiter
 from superset.security.guest_token import GuestTokenResourceType
 from superset.views.base_api import (
     BaseSupersetApi,
@@ -42,6 +44,19 @@ from superset.views.base_api import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Maximum password-reset requests allowed per IP per minute. Kept aggressive to
+# mitigate account enumeration and brute-force probing of the endpoint.
+PASSWORD_RESET_RATE_LIMIT = "5 per minute"  # noqa: S105
+
+
+def _log_password_reset_throttle(request_limit: RequestLimit) -> None:
+    logger.warning(
+        "Rate limit exceeded on password-reset endpoint: ip=%s limit=%s path=%s",
+        get_remote_address(),
+        request_limit.limit,
+        request.path,
+    )
 
 
 class PermissiveSchema(Schema):
@@ -194,6 +209,73 @@ class SecurityRestApi(BaseSupersetApi):
             return self.response_400(message=error.message)
         except ValidationError as error:
             return self.response_400(message=error.messages)
+
+    @expose("/password-reset", methods=("POST",))
+    @limiter.limit(
+        PASSWORD_RESET_RATE_LIMIT,
+        key_func=get_remote_address,
+        on_breach=_log_password_reset_throttle,
+    )
+    @event_logger.log_this
+    @safe
+    @statsd_metrics
+    def password_reset(self) -> Response:
+        """Initiate a password reset for an account.
+        ---
+        post:
+          summary: Initiate a password reset
+          description: >
+            Accepts an email address and, if it maps to an account, dispatches
+            a reset workflow. The response is intentionally generic to avoid
+            account enumeration. Rate limited to 5 requests per minute per IP.
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  type: object
+                  properties:
+                    email:
+                      type: string
+                      format: email
+          responses:
+            200:
+              description: Request accepted
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+            400:
+              $ref: '#/components/responses/400'
+            429:
+              $ref: '#/components/responses/429'
+            500:
+              $ref: '#/components/responses/500'
+        """
+        body = request.get_json(silent=True) or {}
+        email = body.get("email")
+        if not isinstance(email, str) or not email:
+            return self.response_400(message="A valid email is required.")
+        # The reset workflow (lookup + email dispatch) is intentionally
+        # delegated to a deployment-specific hook so this endpoint does not
+        # reveal whether an account exists. The generic response is always
+        # returned on success.
+        reset_hook = current_app.config.get("PASSWORD_RESET_HOOK")
+        if callable(reset_hook):
+            try:
+                reset_hook(email)
+            except Exception:  # pylint: disable=broad-except
+                logger.exception("PASSWORD_RESET_HOOK raised an exception")
+        return self.response(
+            200,
+            message=(
+                "If an account exists for this email, "
+                "a password reset link will be sent."
+            ),
+        )
 
 
 class RoleRestAPI(BaseSupersetApi):
