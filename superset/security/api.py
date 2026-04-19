@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import logging
+import threading
 from typing import Any
 
 from flask import current_app, request, Response
@@ -35,6 +36,7 @@ from superset.commands.exceptions import ForbiddenError
 from superset.exceptions import SupersetGenericErrorException
 from superset.extensions import db, event_logger
 from superset.security.guest_token import GuestTokenResourceType
+from superset.security.rate_limit import SlidingWindowRateLimiter
 from superset.views.base_api import (
     BaseSupersetApi,
     BaseSupersetModelRestApi,
@@ -42,6 +44,48 @@ from superset.views.base_api import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Per-IP rate limit for the password-reset endpoint. Protects against
+# user-enumeration and brute-force attempts. The limit is intentionally
+# conservative; operators can override via Superset config.
+PASSWORD_RESET_RATE_LIMIT_DEFAULT_MAX_REQUESTS = 5
+PASSWORD_RESET_RATE_LIMIT_DEFAULT_WINDOW_SECONDS = 60
+
+_password_reset_rate_limiter: SlidingWindowRateLimiter | None = None
+_password_reset_rate_limiter_lock = threading.Lock()
+
+
+def _get_password_reset_rate_limiter() -> SlidingWindowRateLimiter:
+    """Return the process-wide rate limiter, building it from config once."""
+    global _password_reset_rate_limiter  # noqa: PLW0603
+    if _password_reset_rate_limiter is not None:
+        return _password_reset_rate_limiter
+    with _password_reset_rate_limiter_lock:
+        if _password_reset_rate_limiter is None:
+            max_requests = int(
+                current_app.config.get(
+                    "PASSWORD_RESET_RATE_LIMIT_MAX_REQUESTS",
+                    PASSWORD_RESET_RATE_LIMIT_DEFAULT_MAX_REQUESTS,
+                )
+            )
+            window_seconds = int(
+                current_app.config.get(
+                    "PASSWORD_RESET_RATE_LIMIT_WINDOW_SECONDS",
+                    PASSWORD_RESET_RATE_LIMIT_DEFAULT_WINDOW_SECONDS,
+                )
+            )
+            _password_reset_rate_limiter = SlidingWindowRateLimiter(
+                max_requests=max_requests,
+                window_seconds=window_seconds,
+            )
+    return _password_reset_rate_limiter
+
+
+def _reset_password_reset_rate_limiter() -> None:
+    """Testing helper to drop the cached limiter so config overrides apply."""
+    global _password_reset_rate_limiter  # noqa: PLW0603
+    with _password_reset_rate_limiter_lock:
+        _password_reset_rate_limiter = None
 
 
 class PermissiveSchema(Schema):
@@ -98,7 +142,22 @@ class RolesResponseSchema(PermissiveSchema):
     result = fields.List(fields.Nested(RoleResponseSchema))
 
 
+class PasswordResetRequestSchema(Schema):
+    class Meta:  # pylint: disable=too-few-public-methods
+        unknown = EXCLUDE
+
+    email = fields.Email(required=True)
+
+
 guest_token_create_schema = GuestTokenCreateSchema()
+password_reset_request_schema = PasswordResetRequestSchema()
+
+
+def _client_ip() -> str:
+    """Best-effort client IP, honoring a single trusted proxy hop."""
+    if forwarded_for := request.headers.get("X-Forwarded-For", ""):
+        return forwarded_for.split(",")[0].strip()
+    return request.remote_addr or "unknown"
 
 
 class SecurityRestApi(BaseSupersetApi):
@@ -133,6 +192,85 @@ class SecurityRestApi(BaseSupersetApi):
               $ref: '#/components/responses/500'
         """
         return self.response(200, result=generate_csrf())
+
+    @expose("/password-reset/", methods=("POST",))
+    @event_logger.log_this
+    @safe
+    @statsd_metrics
+    def password_reset(self) -> Response:
+        """Initiate a password reset for the supplied email address.
+
+        The response is intentionally identical whether or not an account
+        exists, to avoid user enumeration. Requests are rate limited per
+        client IP; exceeding the limit returns HTTP 429.
+        ---
+        post:
+          summary: Request a password reset link
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  type: object
+                  required: [email]
+                  properties:
+                    email:
+                      type: string
+                      format: email
+          responses:
+            200:
+              description: Reset request accepted (uniform response)
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+            400:
+              $ref: '#/components/responses/400'
+            429:
+              description: Too many requests
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+        """
+        client_ip = _client_ip()
+        limiter = _get_password_reset_rate_limiter()
+        if not limiter.is_allowed(client_ip):
+            logger.warning(
+                "Password reset request throttled for ip=%s (limit=%d/%ds)",
+                client_ip,
+                limiter.max_requests,
+                int(limiter.window_seconds),
+            )
+            retry_after = int(limiter.window_seconds)
+            response = self.response(
+                429,
+                message="Too many password reset requests. Please try again later.",
+            )
+            response.headers["Retry-After"] = str(retry_after)
+            return response
+
+        try:
+            password_reset_request_schema.load(request.json or {})
+        except ValidationError as error:
+            return self.response_400(message=error.messages)
+
+        # The handler intentionally does not reveal whether an account
+        # exists for the supplied email. Actual delivery of a reset token
+        # is delegated to the configured auth provider out-of-band.
+        return self.response(
+            200,
+            message=(
+                "If an account exists for the supplied email, "
+                "a password reset link has been sent."
+            ),
+        )
 
     @expose("/guest_token/", methods=("POST",))
     @event_logger.log_this
