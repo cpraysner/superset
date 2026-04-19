@@ -626,33 +626,45 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
         self.init_all_dependencies_and_extensions()
 
     def check_secret_key(self) -> None:
-        def log_default_secret_key_warning() -> None:
+        def log_insecure_secret_key_warning(reason: str) -> None:
             top_banner = 80 * "-" + "\n" + 36 * " " + "WARNING\n" + 80 * "-"
             bottom_banner = 80 * "-" + "\n" + 80 * "-"
             logger.warning(top_banner)
             logger.warning(
-                "A Default SECRET_KEY was detected, please use superset_config.py "
-                "to override it.\n"
+                "%s. Set the `SUPERSET_SECRET_KEY` environment variable or "
+                "override `SECRET_KEY` in superset_config.py.\n"
                 "Use a strong complex alphanumeric string and use a tool to help"
                 " you generate \n"
                 "a sufficiently random sequence, ex: openssl rand -base64 42 \n"
                 "For more info, see: https://superset.apache.org/docs/"
-                "configuration/configuring-superset#specifying-a-secret_key"
+                "configuration/configuring-superset#specifying-a-secret_key",
+                reason,
             )
             logger.warning(bottom_banner)
 
-        if self.config["SECRET_KEY"] == CHANGE_ME_SECRET_KEY:
-            if (
-                self.superset_app.debug
-                or self.superset_app.config["TESTING"]
-                or is_test()
-            ):
-                logger.warning("Debug mode identified with default secret key")
-                log_default_secret_key_warning()
-                return
-            log_default_secret_key_warning()
-            logger.error("Refusing to start due to insecure SECRET_KEY")
-            sys.exit(1)
+        secret_key = self.config.get("SECRET_KEY")
+        if not secret_key:
+            reason = "SECRET_KEY is not set"
+        elif secret_key == CHANGE_ME_SECRET_KEY:
+            reason = "A default SECRET_KEY was detected"
+        else:
+            return
+
+        is_dev_or_test = (
+            self.superset_app.debug
+            or self.superset_app.config.get("TESTING")
+            or is_test()
+        )
+        if is_dev_or_test:
+            logger.warning("Debug/test mode identified with insecure SECRET_KEY")
+            log_insecure_secret_key_warning(reason)
+            # Assign a placeholder so the app can still boot in dev/test.
+            self.superset_app.config["SECRET_KEY"] = CHANGE_ME_SECRET_KEY
+            return
+
+        log_insecure_secret_key_warning(reason)
+        logger.error("Refusing to start due to insecure SECRET_KEY")
+        sys.exit(1)
 
     def configure_session(self) -> None:
         if self.config["SESSION_SERVER_SIDE"]:

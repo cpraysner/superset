@@ -51,7 +51,6 @@ from sqlalchemy.orm.query import Query
 from superset.advanced_data_type.plugins.internet_address import internet_address
 from superset.advanced_data_type.plugins.internet_port import internet_port
 from superset.advanced_data_type.types import AdvancedDataType
-from superset.constants import CHANGE_ME_SECRET_KEY
 from superset.jinja_context import BaseTemplateProcessor
 from superset.key_value.types import JsonKeyValueCodec
 from superset.stats_logger import DummyStatsLogger
@@ -227,11 +226,13 @@ HASH_ALGORITHM_FALLBACKS: list[Literal["md5", "sha256"]] = ["md5"]
 
 # ---------------------------------------------------------
 
-# Your App secret key. Make sure you override it on superset_config.py
-# or use `SUPERSET_SECRET_KEY` environment variable.
+# Your App secret key. You MUST set this via the `SUPERSET_SECRET_KEY`
+# environment variable, or by overriding it in `superset_config.py`.
+# There is no hardcoded default: Superset refuses to start in production
+# if SECRET_KEY is unset or still using the insecure placeholder value.
 # Use a strong complex alphanumeric string and use a tool to help you generate
-# a sufficiently random sequence, ex: openssl rand -base64 42"
-SECRET_KEY = os.environ.get("SUPERSET_SECRET_KEY") or CHANGE_ME_SECRET_KEY
+# a sufficiently random sequence, ex: openssl rand -base64 42
+SECRET_KEY: str | None = os.environ.get("SUPERSET_SECRET_KEY")
 
 # The SQLAlchemy connection string.
 SQLALCHEMY_DATABASE_URI = (
